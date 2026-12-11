@@ -1,6 +1,6 @@
 # Windows desktop installer
 
-Double-click `Clipaste-Setup-2.6.1.3-x64.exe` and follow the setup wizard. It installs
+Double-click `Clipaste-Setup-2.6.1.4-x64.exe` and follow the setup wizard. It installs
 for the current Windows user, adds a Start menu shortcut and an uninstall entry,
 and offers automatic startup at sign-in. No administrator privileges, PowerShell
 commands, or custom Codex build are needed. The tray app and daemon are native
@@ -27,7 +27,9 @@ Open **Clipaste** from Start or double-click its notification-area icon:
   review. Existing portable hook registrations are preserved.
 - The live clipboard pane previews text or an image. Text previews are limited
   to 8,000 characters. **Clear clipboard** empties the current Windows clipboard.
-  Hover over the tray icon to see the connection count or the number of images collected.
+  The Clipaste tray icon shows **I** for an image, **T** for text, and **C** for
+  an empty or unsupported clipboard. A green dot means an SSH host is connected.
+  Hover over the icon to see the connection count or the number of images collected.
 - Right-click the icon for all-host controls, the bridge log, logs folder, or
   **Quit Clipaste and stop bridge**. Closing the dashboard merely hides it.
 

@@ -3,6 +3,7 @@ use super::{
     bridge::{self, Bridge, HostState},
     config,
     shortcut::{self, Binding, Hotkey},
+    tray::{ClipboardKind, Tray},
     wide, Handle,
 };
 use image::RgbaImage;
@@ -26,7 +27,6 @@ use windows_sys::Win32::{
     },
     UI::{
         Input::KeyboardAndMouse::{EnableWindow, SetFocus, VK_ESCAPE},
-        Shell::*,
         WindowsAndMessaging::*,
     },
 };
@@ -117,11 +117,12 @@ struct App {
     taskbar_created: u32,
     clipboard_sequence: Option<u32>,
     empty_sequence: Option<u32>,
+    clipboard_kind: ClipboardKind,
     preview: Option<RgbaImage>,
     hosts: Vec<HostState>,
     pending: Option<Receiver<io::Result<()>>>,
     host_feedback: String,
-    tray_label: String,
+    tray: Tray,
 }
 
 unsafe fn window(class: &str, title: &str, style: u32, bounds: [i32; 4]) -> io::Result<HWND> {
@@ -548,6 +549,7 @@ impl App {
         self.preview = None;
         match preview {
             Preview::Empty => {
+                self.clipboard_kind = ClipboardKind::Empty;
                 text(
                     self.dashboard.clipboard,
                     "Current clipboard — Empty or unsupported format",
@@ -555,10 +557,12 @@ impl App {
                 text(self.dashboard.text, "");
             }
             Preview::Text(value) => {
+                self.clipboard_kind = ClipboardKind::Text;
                 text(self.dashboard.clipboard, "Current clipboard — Text");
                 text(self.dashboard.text, &value);
             }
             Preview::Image(image) => {
+                self.clipboard_kind = ClipboardKind::Image;
                 text(
                     self.dashboard.clipboard,
                     &format!(
@@ -577,7 +581,12 @@ impl App {
         Ok(true)
     }
 
-    fn tray(&mut self, action: u32) {
+    fn refresh_tray(&mut self) {
+        let connected = self
+            .hosts
+            .iter()
+            .filter(|host| host.state == "connected")
+            .count();
         let label = if self.batch.collecting {
             format!(
                 "Clipaste | {} screenshots collected",
@@ -585,31 +594,12 @@ impl App {
             )
         } else {
             format!(
-                "Clipaste | {}/{} hosts connected",
-                self.hosts
-                    .iter()
-                    .filter(|host| host.state == "connected")
-                    .count(),
-                self.hosts.len()
+                "Clipaste | {connected}/{} connected | {}",
+                self.hosts.len(),
+                self.clipboard_kind.label(),
             )
         };
-        if action == NIM_MODIFY && label == self.tray_label {
-            return;
-        }
-        self.tray_label = label;
-        unsafe {
-            let mut icon: NOTIFYICONDATAW = std::mem::zeroed();
-            icon.cbSize = std::mem::size_of::<NOTIFYICONDATAW>() as u32;
-            icon.uID = 1;
-            icon.hWnd = self.dashboard.window;
-            icon.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
-            icon.uCallbackMessage = TRAY;
-            icon.hIcon = LoadIconW(null_mut(), IDI_APPLICATION);
-            for (output, unit) in icon.szTip.iter_mut().zip(wide(&self.tray_label)) {
-                *output = unit;
-            }
-            Shell_NotifyIconW(action, &icon);
-        }
+        self.tray.update(self.clipboard_kind, connected > 0, label);
     }
 
     fn tray_menu(&self) {
@@ -816,7 +806,7 @@ impl App {
             };
             text(self.dashboard.status, &summary);
         }
-        self.tray(NIM_MODIFY);
+        self.refresh_tray();
     }
 
     fn host_task(&mut self, alias: String, add: bool, install: bool) -> io::Result<()> {
@@ -1094,7 +1084,10 @@ unsafe extern "system" fn procedure(window: HWND, msg: u32, wp: WPARAM, lp: LPAR
             WM_ENDSESSION if wp != 0 => unsafe {
                 PostQuitMessage(0);
             },
-            _ if app.taskbar_created != 0 && msg == app.taskbar_created => app.tray(NIM_ADD),
+            _ if app.taskbar_created != 0 && msg == app.taskbar_created => {
+                app.tray.taskbar_created();
+                app.refresh_tray();
+            }
             _ if app.hotkey.accepts(msg, wp) => app.open_batch(),
             _ => return false,
         }
@@ -1162,14 +1155,15 @@ pub fn run(
         taskbar_created,
         clipboard_sequence: None,
         empty_sequence: None,
+        clipboard_kind: ClipboardKind::Empty,
         preview: None,
         hosts: Vec::new(),
         pending: None,
         host_feedback: String::new(),
-        tray_label: String::new(),
+        tray: Tray::new(window, TRAY),
     };
     app.refresh_batch();
-    app.tray(NIM_ADD);
+    app.refresh_tray();
     let shortcut_dialog = app.shortcut_window.window;
     APP.with(|slot| *slot.borrow_mut() = Some(app));
     unsafe {
@@ -1205,7 +1199,6 @@ pub fn run(
         windows_sys::Win32::System::DataExchange::RemoveClipboardFormatListener(window);
     }
     if let Some(mut app) = APP.with(|slot| slot.borrow_mut().take()) {
-        app.tray(NIM_DELETE);
         let _ = app.batch.clear(unsafe { GetClipboardSequenceNumber() });
     }
     Ok(())

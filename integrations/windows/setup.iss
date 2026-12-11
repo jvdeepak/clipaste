@@ -2,7 +2,7 @@
   #define BuildDir "..\..\target\desktop"
 #endif
 #ifndef AppVersion
-  #define AppVersion "2.6.1.3"
+  #define AppVersion "2.6.1.4"
 #endif
 [Setup]
 AppId={{A8A74E40-D630-4DAC-9B13-CCBB54A08DC6}

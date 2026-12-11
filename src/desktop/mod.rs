@@ -2,6 +2,7 @@ mod batch;
 mod bridge;
 mod config;
 mod shortcut;
+mod tray;
 mod ui;
 
 use std::{
@@ -90,6 +91,7 @@ fn self_test() -> io::Result<()> {
     let result = (|| {
         config::self_test(&root)?;
         shortcut::self_test();
+        tray::self_test()?;
         batch::self_test(&root)
     })();
     fs::remove_dir_all(root)?;
