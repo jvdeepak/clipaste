@@ -1,6 +1,6 @@
 use crate::common;
 use std::ptr;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::OnceLock;
 use windows_sys::Win32::Foundation::*;
 use windows_sys::Win32::System::DataExchange::*;
@@ -22,6 +22,15 @@ static mut LAST_SEQ: u32 = 0;
 static LATEST: OnceLock<common::LatestImage> = OnceLock::new();
 /// Set once in `run`, before the listener can deliver any clipboard update.
 static SERVER_ONLY: AtomicBool = AtomicBool::new(false);
+static PUBLISHED_SEQUENCE: AtomicU32 = AtomicU32::new(0);
+
+pub(crate) fn current_image(latest: &common::LatestImage) -> Option<std::path::PathBuf> {
+    let image = latest.lock().ok()?;
+    let sequence = unsafe { GetClipboardSequenceNumber() };
+    (sequence == PUBLISHED_SEQUENCE.load(Ordering::Relaxed))
+        .then(|| image.clone())
+        .flatten()
+}
 
 /// Check if clipboard has image data but no text or file drop
 fn is_image_only_clipboard() -> bool {
@@ -36,7 +45,7 @@ fn is_image_only_clipboard() -> bool {
 }
 
 /// Read CF_DIB data from clipboard and convert to PNG
-fn read_clipboard_as_png() -> Option<Vec<u8>> {
+fn read_clipboard_as_png() -> Option<(Vec<u8>, u32)> {
     unsafe {
         if OpenClipboard(ptr::null_mut() as HWND) == 0 {
             return None;
@@ -58,13 +67,13 @@ fn read_clipboard_as_png() -> Option<Vec<u8>> {
             let dib_data = data.to_vec();
 
             GlobalUnlock(handle as *mut _);
-            Some(dib_data)
+            Some((dib_data, GetClipboardSequenceNumber()))
         })();
 
         CloseClipboard();
 
-        let dib_data = result?;
-        common::dib_to_png(&dib_data)
+        let (dib_data, sequence) = result?;
+        Some((common::dib_to_png(&dib_data)?, sequence))
     }
 }
 
@@ -114,11 +123,19 @@ fn write_path_to_clipboard(path: &str, png_data: &[u8]) {
 }
 
 fn normalize(latest: &common::LatestImage, server_only: bool) {
+    // In bridge-only mode every event belongs to another app. Invalidate the
+    // previous screenshot before reading, so copying text (or a failed capture)
+    // cannot silently serve an unrelated old image to the next remote prompt.
+    if server_only {
+        if let Ok(mut guard) = latest.lock() {
+            *guard = None;
+        }
+    }
     if !is_image_only_clipboard() {
         return;
     }
 
-    let png_data = match read_clipboard_as_png() {
+    let (png_data, sequence) = match read_clipboard_as_png() {
         Some(d) => d,
         None => {
             common::log("failed to read clipboard image as PNG");
@@ -134,6 +151,7 @@ fn normalize(latest: &common::LatestImage, server_only: bool) {
     // Update shared state for HTTP server
     if let Ok(mut guard) = latest.lock() {
         *guard = Some(file_path.clone());
+        PUBLISHED_SEQUENCE.store(sequence, Ordering::Relaxed);
     }
 
     let filename = file_path
@@ -240,6 +258,11 @@ pub fn run(latest: common::LatestImage, server_only: bool) {
         }
 
         common::log("clipboard listener registered (event-driven, no polling)");
+
+        // Include a screenshot copied before login/startup without requiring a recopy.
+        if server_only {
+            normalize(LATEST.get().expect("clipboard state initialized"), true);
+        }
 
         let mut msg: MSG = std::mem::zeroed();
         while GetMessageW(&mut msg, ptr::null_mut() as HWND, 0, 0) > 0 {

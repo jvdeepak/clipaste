@@ -8,6 +8,8 @@ mod server;
 mod ssh_setup;
 #[cfg(target_os = "windows")]
 mod windows;
+#[cfg(target_os = "windows")]
+mod windows_dib;
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
@@ -88,6 +90,7 @@ fn main() {
         eprintln!("clipaste: cannot start HTTP server: {e}");
         std::process::exit(1);
     }
+    common::start_cache_cleanup(latest.clone());
 
     // Start clipboard watcher (platform-specific)
     #[cfg(target_os = "macos")]
