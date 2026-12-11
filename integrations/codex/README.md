@@ -19,6 +19,11 @@ in the same Codex session suppress duplicate hook errors and tell the model that
 no image was supplied. A 15-second cooldown avoids repeated connection attempts.
 Recovery resets the warning state. Codex must have `view_image` available.
 
+For multiple images in one prompt, finish a [screenshot batch in the Windows
+app](../windows/README.md#screenshot-batches-over-ssh) and use `$clipboards` or
+`@clipboards`. The hook provides a private snapshot for each image in the
+displayed order. Batches use the private Unix socket bridge.
+
 ## One-time remote setup
 
 Requires stock Codex with `UserPromptSubmit` hooks (verified target: 0.160.0),

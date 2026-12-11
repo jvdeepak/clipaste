@@ -6,12 +6,15 @@ import os
 from pathlib import Path
 import stat
 import socket
+import socketserver
 import struct
 import subprocess
 import sys
 import tempfile
+import threading
 import unittest
 from unittest import mock
+import zipfile
 import zlib
 
 SCRIPT = Path(__file__).with_name("clipboard_hook.py")
@@ -24,10 +27,22 @@ def chunk(kind, data):
     return struct.pack(">I", len(data)) + kind + data + struct.pack(">I", zlib.crc32(kind + data))
 
 
-PNG = (b"\x89PNG\r\n\x1a\n"
-       + chunk(b"IHDR", struct.pack(">IIBBBBB", 1, 1, 8, 2, 0, 0, 0))
-       + chunk(b"IDAT", zlib.compress(b"\0\xff\0\0"))
-       + chunk(b"IEND", b""))
+def png(rgb):
+    return (b"\x89PNG\r\n\x1a\n"
+            + chunk(b"IHDR", struct.pack(">IIBBBBB", 1, 1, 8, 2, 0, 0, 0))
+            + chunk(b"IDAT", zlib.compress(b"\0" + rgb))
+            + chunk(b"IEND", b""))
+
+
+PNG = png(b"\xff\0\0")
+
+
+def batch_archive(entries):
+    body = io.BytesIO()
+    with zipfile.ZipFile(body, "w") as archive:
+        for name, image in entries:
+            archive.writestr(name, image)
+    return body.getvalue()
 
 
 class HookTests(unittest.TestCase):
@@ -117,6 +132,59 @@ class HookTests(unittest.TestCase):
                        "@clipboard_extra", "@@clipboard"):
             self.assertFalse(hook.wants_image(self.event(prompt)))
         self.assertFalse(hook.wants_image({"hook_event_name": "Stop", "prompt": "@clipboard"}))
+
+    def test_batch_marker_is_distinct(self):
+        for prompt in ("Compare ($clipboards).", "@clipboards!", "$clipboards @clipboard"):
+            self.assertEqual(hook.requested_marker(self.event(prompt)), "@clipboards")
+        for prompt in ("foo@clipboards", "$clipboards.json", "path/$clipboards", "$clipboards_more"):
+            self.assertIsNone(hook.requested_marker(self.event(prompt)))
+
+    @unittest.skipIf(os.name == "nt", "Unix account permissions")
+    def test_batch_hook_reads_ordered_images_through_private_socket(self):
+        images = [png(bytes((i, 255 - i, i))) for i in range(9)]
+        body = batch_archive([(f"{i}.png", image) for i, image in enumerate(images, 1)])
+        requests = []
+
+        class Handler(socketserver.StreamRequestHandler):
+            def handle(self):
+                requests.append(self.rfile.readline().strip())
+                while self.rfile.readline() not in (b"\r\n", b""):
+                    pass
+                self.wfile.write(f"HTTP/1.1 200 OK\r\nContent-Length: {len(body)}\r\n\r\n".encode())
+                self.wfile.write(body)
+
+        with tempfile.TemporaryDirectory() as temp:
+            home = Path(temp)
+            path = hook.prepare_socket(home)
+            with socketserver.UnixStreamServer(path, Handler) as server:
+                worker = threading.Thread(target=server.serve_forever, daemon=True)
+                worker.start()
+                try:
+                    result = hook.handle_event(self.event("Compare $clipboards"), path, home / "images")
+                finally:
+                    server.shutdown()
+                    worker.join()
+            self.assertEqual(requests, [b"GET /clipboard/batch HTTP/1.1"])
+            context = result["hookSpecificOutput"]["additionalContext"]
+            ordered = [Path(json.loads(line.split(". ", 1)[1])) for line in context.splitlines()
+                       if line[:1].isdigit()]
+            self.assertEqual([image.read_bytes() for image in ordered], images)
+            self.assertEqual(len(set(ordered)), len(images))
+            self.assertTrue(all(stat.S_IMODE(image.stat().st_mode) == 0o600 for image in ordered))
+
+    def test_damaged_batch_rolls_back_snapshots(self):
+        with tempfile.TemporaryDirectory() as temp:
+            directory = Path(temp)
+            for entries in ([("1.png", PNG), ("2.png", b"not a PNG")],
+                            [("1.png", PNG), ("../2.png", PNG)],
+                            []):
+                with self.assertRaises(hook.ClipboardError):
+                    hook.save_batch(io.BytesIO(batch_archive(entries)), directory)
+                self.assertEqual(list(directory.iterdir()), [])
+            with mock.patch.object(hook, "MAX_BATCH_DATA", len(PNG)):
+                with self.assertRaisesRegex(hook.ClipboardError, "image data limit"):
+                    hook.save_batch(io.BytesIO(batch_archive([("1.png", PNG), ("2.png", PNG)])), directory)
+            self.assertEqual(list(directory.iterdir()), [])
 
     def test_no_marker_never_fetches_or_writes(self):
         with tempfile.TemporaryDirectory() as temp:

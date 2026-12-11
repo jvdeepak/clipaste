@@ -8,6 +8,8 @@ mod server;
 mod ssh_setup;
 #[cfg(target_os = "windows")]
 mod windows;
+#[cfg(target_os = "windows")]
+mod windows_dib;
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();

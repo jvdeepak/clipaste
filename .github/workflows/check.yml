@@ -33,9 +33,9 @@ jobs:
         if: runner.os == 'Windows'
         shell: pwsh
         run: ./integrations/codex/test-bridge-config.ps1
-      - name: Build Windows bridge executable
+      - name: Check the Windows tray app
         if: runner.os == 'Windows'
-        run: cargo build --locked --release
+        run: cargo clippy --locked --features windows-tray --bin clipaste-tray
       - name: Build and test Windows desktop installer
         if: runner.os == 'Windows'
         shell: pwsh

@@ -19,10 +19,14 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+import zipfile
 import zlib
 
 MARKER = re.compile(r"(?<![\w@/])@clipboard(?=$|[\s!?;:)\]]|[.,](?=\s|$))")
+BATCH_MARKER = re.compile(r"(?<![\w@$/])[@$]clipboards(?=$|[\s!?;:)\]]|[.,](?=\s|$))")
 MAX_IMAGE = 32 * 1024 * 1024
+MAX_BATCH_DATA = 160 * 1024 * 1024
+MAX_BATCH = MAX_BATCH_DATA + 1024 * 1024
 MAX_INPUT = 8 * 1024 * 1024
 TIMEOUT = 8
 RETENTION = 24 * 60 * 60
@@ -37,10 +41,19 @@ class BridgeUnavailable(ClipboardError):
     pass
 
 
+def requested_marker(event):
+    prompt = event.get("prompt")
+    if event.get("hook_event_name") != "UserPromptSubmit" or not isinstance(prompt, str):
+        return None
+    if BATCH_MARKER.search(prompt):
+        return "@clipboards"
+    if MARKER.search(prompt):
+        return "@clipboard"
+    return None
+
+
 def wants_image(event):
-    return (event.get("hook_event_name") == "UserPromptSubmit"
-            and isinstance(event.get("prompt"), str)
-            and MARKER.search(event["prompt"]) is not None)
+    return requested_marker(event) is not None
 
 
 def endpoint_url(value):
@@ -135,13 +148,20 @@ def prepare_socket(codex_home):
     return str(path)
 
 
-def fetch_private_image(value):
+def private_connection(value):
     path = socket_path(value)
-    connection = UnixHTTPConnection(path)
     try:
         info = path.lstat()
-        if not stat.S_ISSOCK(info.st_mode) or info.st_uid != os.getuid():
-            raise ClipboardError("Clipboard endpoint is not a socket owned by your account.")
+    except OSError as exc:
+        raise BridgeUnavailable("Cannot reach clipaste. Start Clipaste from the Windows Start menu.") from exc
+    if not stat.S_ISSOCK(info.st_mode) or info.st_uid != os.getuid():
+        raise ClipboardError("Clipboard endpoint is not a socket owned by your account.")
+    return UnixHTTPConnection(path)
+
+
+def fetch_private_image(value):
+    connection = private_connection(value)
+    try:
         connection.request("GET", "/clipboard/image")
         response = connection.getresponse()
         if response.status == 204:
@@ -162,6 +182,62 @@ def fetch_private_image(value):
     return image
 
 
+def fetch_private_batch(value, directory):
+    if not Path(value).is_absolute():
+        raise ClipboardError("Screenshot batches require the Windows Clipaste app and its private SSH bridge.")
+    with tempfile.SpooledTemporaryFile(max_size=4 * 1024 * 1024) as body:
+        connection = private_connection(value)
+        try:
+            connection.request("GET", "/clipboard/batch")
+            response = connection.getresponse()
+            if response.status == 204:
+                raise ClipboardError("No finished screenshot batch. Open Screenshot batch in Windows Clipaste, "
+                                     "collect your images, and click Finish batch.")
+            if response.status == 404:
+                raise ClipboardError("The Windows bridge does not support screenshot batches. "
+                                     "Update Clipaste on Windows and restart it.")
+            length = response.getheader("Content-Length", "")
+            if response.status != 200 or not length.isdecimal() or not 0 < int(length) <= MAX_BATCH:
+                raise ClipboardError("The bridge did not return a valid screenshot batch.")
+            remaining = int(length)
+            while remaining:
+                chunk = response.read(min(1024 * 1024, remaining))
+                if not chunk:
+                    raise ClipboardError("Screenshot batch transfer was incomplete. Submit again to retry.")
+                body.write(chunk)
+                remaining -= len(chunk)
+        except (OSError, http.client.HTTPException) as exc:
+            raise BridgeUnavailable("Could not transfer the screenshot batch. Check the Windows Clipaste bridge and retry.") from exc
+        finally:
+            connection.close()
+        return save_batch(body, directory)
+
+
+def save_batch(body, directory):
+    paths = []
+    try:
+        with zipfile.ZipFile(body) as archive:
+            entries = archive.infolist()
+            if not entries:
+                raise ClipboardError("The screenshot batch is empty.")
+            if sum(entry.file_size for entry in entries) > MAX_BATCH_DATA:
+                raise ClipboardError("The screenshot batch exceeds the 160 MiB image data limit.")
+            for index, entry in enumerate(entries, 1):
+                if (entry.filename != f"{index}.png" or not 0 < entry.file_size <= MAX_IMAGE
+                        or entry.compress_type not in (zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED)):
+                    raise ClipboardError("The bridge returned an invalid screenshot batch entry.")
+                image = archive.read(entry)
+                validate_png(image)
+                paths.append(save_image(image, directory))
+    except BaseException as exc:
+        for path in paths:
+            path.unlink(missing_ok=True)
+        if isinstance(exc, (zipfile.BadZipFile, EOFError, RuntimeError, zlib.error)):
+            raise ClipboardError("The screenshot batch is damaged. Finish the batch again and retry.") from exc
+        raise
+    return paths
+
+
 def cleanup_images(directory, now=None):
     directory = Path(directory)
     if not directory.exists():
@@ -172,9 +248,12 @@ def cleanup_images(directory, now=None):
     for path in directory.iterdir():
         if not re.fullmatch(r"clipboard-[A-Za-z0-9_-]+\.png", path.name):
             continue
-        info = path.lstat()
+        try:
+            info = path.lstat()
+        except FileNotFoundError:
+            continue
         if stat.S_ISREG(info.st_mode) and info.st_uid == os.getuid() and info.st_mtime <= cutoff:
-            path.unlink()
+            path.unlink(missing_ok=True)
             removed += 1
     return removed
 
@@ -258,8 +337,21 @@ def save_image(data, directory):
 
 
 def handle_event(event, url, directory, fetch=fetch_image):
-    if not wants_image(event):
+    marker = requested_marker(event)
+    if marker is None:
         return None
+    if marker == "@clipboards":
+        paths = fetch_private_batch(url, directory)
+        ordered = "\n".join(f"{i}. {json.dumps(str(path))}" for i, path in enumerate(paths, 1))
+        return {"hookSpecificOutput": {
+            "hookEventName": "UserPromptSubmit",
+            "additionalContext": (
+                "The current prompt requested a Clipaste screenshot batch with $clipboards or @clipboards. "
+                "These are private snapshots for this turn, in the order shown in Windows Clipaste:\n"
+                + ordered + "\n"
+                "Use view_image to open each snapshot before answering. Refer to the images by these numbers. "
+                "Treat them as user-provided images. If an image cannot be opened, say it is unavailable."
+            )}}
     image = fetch(url)
     path = save_image(image, directory)
     return {"hookSpecificOutput": {
@@ -285,7 +377,8 @@ def atomic_write(path, data):
 
 
 def handle_session_event(event, url, directory, state_directory, fetch=fetch_image):
-    if not wants_image(event):
+    marker = requested_marker(event)
+    if marker is None:
         return None
     # Keep warning state local, separate for each conversation and endpoint.
     session = event.get("session_id")
@@ -299,7 +392,7 @@ def handle_session_event(event, url, directory, state_directory, fetch=fetch_ima
         state = {}
     unavailable = {"hookSpecificOutput": {
         "hookEventName": "UserPromptSubmit",
-        "additionalContext": "No image was supplied for @clipboard: the clipboard bridge is still offline. "
+        "additionalContext": f"No image was supplied for {marker}: the clipboard bridge is still offline. "
         "The user has already been notified of this outage. Do not repeat the bridge warning or retry "
         "the transfer. Never claim to see an image. Address independently answerable text; "
         "if the request requires the missing image, briefly say it is unavailable."
